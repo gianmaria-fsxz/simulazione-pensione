@@ -184,6 +184,8 @@ function simulateOnePath(p, getReturns) {
       const incr = s.type === "pct" ? p.speseVive * ((s.value || 0) / 100) : (s.value || 0);
       return sum + incr * ((s.reduzionePct ?? 100) / 100);
     }, 0);
+    const pacOggi = p.annualContrib * Math.pow(1 + (p.pacGrowthPct || 0) / 100, yearsElapsed);
+    const contribEffettivo = Math.max(0, pacOggi - riduzionePacIntervalli);
 
     // --- fotografia dello stato all'età ESATTA, prima di qualunque versamento/prelievo/rendimento dell'anno ---
     const totalPortfolioSnap = totalBal();
@@ -204,6 +206,8 @@ function simulateOnePath(p, getReturns) {
       montanteInps: Math.round(age <= p.pensionAge ? inpsMontante : 0),
       capitaleVersato: Math.round(capitaleVersato),
       speseAnnue: Math.round(speseOggi),
+      pacAnnuo: working ? Math.round(contribEffettivo) : 0,
+      ralAnnua: working ? Math.round(ralOggi) : 0,
       surplus,
       spesaExtra: spesaExtraAnno,
       fase: working ? "attiva" : bridgePhase ? "ponte" : fondoPhase ? "fondo" : "pensione"
@@ -212,8 +216,6 @@ function simulateOnePath(p, getReturns) {
     // --- da qui in poi: attività dell'anno vissuto a questa età, che portano allo stato dell'età successiva ---
 
     if (working) {
-      const pacOggi = p.annualContrib * Math.pow(1 + (p.pacGrowthPct || 0) / 100, yearsElapsed);
-      const contribEffettivo = Math.max(0, pacOggi - riduzionePacIntervalli);
       ASSET_KEYS.forEach((k) => { bal[k] += contribEffettivo * targetMix[k]; basis[k] += contribEffettivo * targetMix[k]; });
       capitaleVersato += contribEffettivo;
 
@@ -350,6 +352,8 @@ const LINE_MARKERS = {
   mcMedian: { symbol: "star", offset: 1 },
   mcP25: { symbol: "wye", offset: 3 },
   speseAnnue: { symbol: "ring", offset: 0 },
+  pacAnnuo: { symbol: "circle", offset: 2 },
+  ralAnnua: { symbol: "triangleDown", offset: 1 },
 };
 
 function MarkerSymbol({ symbol, cx, cy, color, size = 7 }) {
@@ -364,6 +368,12 @@ function MarkerSymbol({ symbol, cx, cy, color, size = 7 }) {
         strokeWidth={1.8}
       />
     );
+  }
+  if (symbol === "triangleDown") {
+    const w = size * 0.52;
+    const h = size * 0.45;
+    const d = `M ${cx - w},${cy - h * 0.75} L ${cx + w},${cy - h * 0.75} L ${cx},${cy + h * 1.05} Z`;
+    return <path d={d} fill={color} stroke="#FFFFFF" strokeWidth={0.8} />;
   }
   return (
     <Symbols
@@ -792,7 +802,7 @@ export default function App() {
             <CartesianGrid stroke="#EAE5D8" />
             <XAxis dataKey="age" tick={{ fontSize: 11, fontFamily: "Helvetica Neue" }} />
             <YAxis yAxisId="left" tick={{ fontSize: 11, fontFamily: "Helvetica Neue" }} tickFormatter={(v) => `${Math.round(v / 1000)}k`} />
-            <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 10, fontFamily: "Helvetica Neue", fill: "#8A5A00" }} tickFormatter={(v) => `${Math.round(v / 1000)}k`} />
+            <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 10, fontFamily: "Helvetica Neue", fill: "#5C6B67" }} tickFormatter={(v) => `${Math.round(v / 1000)}k`} />
             <Tooltip
               formatter={(v, name) => [`${fmt(v)} €`, name]}
               labelFormatter={(a) => `Età ${a}`}
@@ -816,6 +826,8 @@ export default function App() {
             <Line yAxisId="left" type="monotone" dataKey="mcMedian" name="Montecarlo mediana" stroke="#C2185B" strokeWidth={2.5} dot={makeLineDot("mcMedian", "#C2185B")} activeDot={makeLineActiveDot("mcMedian", "#C2185B")} hide={Boolean(hiddenSeries.mcMedian)} />
             <Line yAxisId="left" type="monotone" dataKey="mcP25" name="Montecarlo 25° percentile" stroke="#C2185B" strokeWidth={1.5} strokeDasharray="5 3" dot={makeLineDot("mcP25", "#C2185B")} activeDot={makeLineActiveDot("mcP25", "#C2185B")} hide={Boolean(hiddenSeries.mcP25)} />
             <Line yAxisId="right" type="monotone" dataKey="speseAnnue" name="Spese vive annue (asse destro)" stroke="#8A5A00" strokeWidth={1.5} strokeDasharray="6 2" dot={makeLineDot("speseAnnue", "#8A5A00")} activeDot={makeLineActiveDot("speseAnnue", "#8A5A00")} hide={Boolean(hiddenSeries.speseAnnue)} />
+            <Line yAxisId="right" type="monotone" dataKey="pacAnnuo" name="PAC annuo (asse destro)" stroke="#2E7D32" strokeWidth={1.5} strokeDasharray="3 2" dot={makeLineDot("pacAnnuo", "#2E7D32")} activeDot={makeLineActiveDot("pacAnnuo", "#2E7D32")} hide={Boolean(hiddenSeries.pacAnnuo)} />
+            <Line yAxisId="right" type="monotone" dataKey="ralAnnua" name="RAL annua (asse destro)" stroke="#00838F" strokeWidth={1.75} strokeDasharray="8 3" dot={makeLineDot("ralAnnua", "#00838F")} activeDot={makeLineActiveDot("ralAnnua", "#00838F")} hide={Boolean(hiddenSeries.ralAnnua)} />
             <ReferenceLine yAxisId="left" x={p.retireAge} stroke="#8A8578" strokeDasharray="3 3"
               label={<StackedRefLabel value="Stop lavoro" fill="#5C6B67" yOffset={4} />} />
             <ReferenceLine yAxisId="left" x={p.renditaAge} stroke="#8A8578" strokeDasharray="3 3"
