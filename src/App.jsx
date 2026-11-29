@@ -1,14 +1,19 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   ComposedChart, Area, Line, XAxis, YAxis, CartesianGrid, Tooltip,
-  ReferenceLine, ResponsiveContainer, Legend
+  ReferenceLine, ResponsiveContainer, Legend, Symbols
 } from "recharts";
 
 // ---------- INPS coefficiente di trasformazione (tabella semplificata) ----------
+// Tabella coefficienti di trasformazione. Valori a 64, 67 e 71 aggiornati alla tabella 2027
+// (ufficializzata da decreto ministeriale, ottobre 2026); le età intermedie restano quelle
+// del biennio precedente, non ancora pubblicate per il 2027 al momento della scrittura —
+// trattale come approssimazione, verifica la tabella ufficiale INPS per precisione puntuale
+// su età diverse da 64/67/71.
 const COEFF_TABLE = {
   57: 4.586, 58: 4.664, 59: 4.746, 60: 4.833, 61: 4.926, 62: 5.025,
-  63: 5.130, 64: 5.243, 65: 5.363, 66: 5.492, 67: 5.630, 68: 5.777,
-  69: 5.936, 70: 6.106, 71: 6.289
+  63: 5.130, 64: 5.009, 65: 5.363, 66: 5.492, 67: 5.514, 68: 5.777,
+  69: 5.936, 70: 6.106, 71: 6.382
 };
 function coeffTrasformazione(age) {
   const ages = Object.keys(COEFF_TABLE).map(Number).sort((a, b) => a - b);
@@ -49,8 +54,10 @@ function nettoPensioneInps(lordo, addizionaliPct) {
 }
 const fmt = (n) => Math.round(n).toLocaleString("it-IT");
 
-// Percentuale azionaria target per una data età (glide path lineare)
-function equityPctForAge(age, p) {
+const ASSET_KEYS = ["azioni", "obbligazioni", "oro", "bitcoin"];
+
+// Percentuale azionaria (sul "nucleo" azioni+obbligazioni) per una data età (glide path lineare)
+function equityShareOfCore(age, p) {
   const glideStartAge = p.retireAge - p.glideYears;
   if (age <= glideStartAge) return p.equityPctStart;
   if (age >= p.retireAge) return p.equityPctRetirement;
@@ -58,200 +65,267 @@ function equityPctForAge(age, p) {
   return p.equityPctStart + t * (p.equityPctRetirement - p.equityPctStart);
 }
 
-function useSimulation(p) {
-  return useMemo(() => {
-    const rows = [];
-    // due riserve separate: ognuna compone al proprio rendimento
-    let eqBal = p.portfolioStart * (p.equityPctStart / 100);
-    let eqBasis = eqBal;
-    let boBal = p.portfolioStart * (1 - p.equityPctStart / 100);
-    let boBasis = boBal;
-    let fondoBal = p.fondoPensioneAttivo ? (p.fondoSaldoIniziale || 0) : 0;
-    let inpsMontante = p.inpsMontanteIniziale || 0;
-    let renditaFondoNetta = null;
-    let renditaLordaFondo = null;
-    let inpsNetta = null;
-    let inpsLordaFinale = null;
-    let anticipata64Lorda = null;
-    let depletionAge = null;
-    let bufferBreachAge = null;
-    let capitaleVersato = p.portfolioStart; // solo il capitale messo di tasca propria, senza contare alcun rendimento
+// Mix target completo sui 4 asset per una data età: oro e bitcoin restano sleeve fisse, azioni/obbligazioni si dividono il resto secondo il glide
+function targetMixForAge(age, p) {
+  const altPct = (p.oroPct + p.bitcoinPct) / 100;
+  const core = Math.max(0, 1 - altPct);
+  const eqShare = equityShareOfCore(age, p) / 100;
+  return {
+    azioni: core * eqShare,
+    obbligazioni: core * (1 - eqShare),
+    oro: p.oroPct / 100,
+    bitcoin: p.bitcoinPct / 100,
+  };
+}
 
-    const fondoContribYears = p.renditaAge - Math.min(p.fondoStartAge, p.currentAge);
-    const aliquotaRendita = Math.max(9, 15 - 0.3 * Math.max(0, fondoContribYears - 15)) / 100;
+function randNormal(mean, std) {
+  let u = 0, v = 0;
+  while (u === 0) u = Math.random();
+  while (v === 0) v = Math.random();
+  const z = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+  return mean + std * z;
+}
 
-    // preleva proporzionalmente dai due asset in base al peso attuale, tassando solo la plusvalenza di ciascuno
-    const withdraw = (amount) => {
-      const totalBal = eqBal + boBal;
-      if (amount <= 0 || totalBal <= 0) return;
-      const wEq = eqBal / totalBal, wBo = boBal / totalBal;
-      const gainEq = eqBal > 0 ? Math.max(0, (eqBal - eqBasis) / eqBal) : 0;
-      const gainBo = boBal > 0 ? Math.max(0, (boBal - boBasis) / boBal) : 0;
-      const blendedTax = wEq * gainEq * (p.taxEquity / 100) + wBo * gainBo * (p.taxBond / 100);
-      const gross = amount / Math.max(0.01, 1 - blendedTax);
-      const wdEq = gross * wEq, wdBo = gross * wBo;
-      eqBasis -= eqBasis * (wdEq / Math.max(eqBal, 0.0001));
-      boBasis -= boBasis * (wdBo / Math.max(boBal, 0.0001));
-      eqBal -= wdEq; boBal -= wdBo;
-    };
+function percentile(sortedArr, q) {
+  const idx = (sortedArr.length - 1) * q;
+  const lo = Math.floor(idx), hi = Math.ceil(idx);
+  if (lo === hi) return sortedArr[lo];
+  return sortedArr[lo] + (sortedArr[hi] - sortedArr[lo]) * (idx - lo);
+}
 
-    // vende dall'asset in eccesso (tassando la plusvalenza) per riportare il mix al target: ribilancio con attrito fiscale
-    const rebalance = (targetPct) => {
-      const totalBal = eqBal + boBal;
-      if (totalBal <= 0) return;
-      const targetEq = totalBal * targetPct;
-      const diff = eqBal - targetEq; // >0: azioni in eccesso, <0: obbligaz./oro in eccesso
-      if (Math.abs(diff) < 1) return;
-      if (diff > 0) {
-        const gainFrac = eqBal > 0 ? Math.max(0, (eqBal - eqBasis) / eqBal) : 0;
-        const tax = diff * gainFrac * (p.taxEquity / 100);
-        eqBasis -= eqBasis * (diff / Math.max(eqBal, 0.0001));
-        eqBal -= diff;
-        const net = diff - tax;
-        boBal += net; boBasis += net;
-      } else {
-        const sell = -diff;
-        const gainFrac = boBal > 0 ? Math.max(0, (boBal - boBasis) / boBal) : 0;
-        const tax = sell * gainFrac * (p.taxBond / 100);
-        boBasis -= boBasis * (sell / Math.max(boBal, 0.0001));
-        boBal -= sell;
-        const net = sell - tax;
-        eqBal += net; eqBasis += net;
-      }
-    };
+// ---------- motore di simulazione condiviso: un'unica passata, con rendimenti forniti da getReturns(age) ----------
+// getReturns(age) => { azioni, obbligazioni, oro, bitcoin } rendimenti reali %, usati per la crescita di quell'anno.
+// Per il grafico principale sono fissi (attesi); per Montecarlo sono estratti casualmente ogni anno.
+function simulateOnePath(p, getReturns) {
+  const rows = [];
+  const initMix = targetMixForAge(p.currentAge, p);
+  const bal = {}, basis = {};
+  ASSET_KEYS.forEach((k) => { bal[k] = p.portfolioStart * initMix[k]; basis[k] = bal[k]; });
+  const taxRate = { azioni: p.taxEquity, obbligazioni: p.taxBond, oro: p.taxOro, bitcoin: p.taxBitcoin };
 
-    for (let age = p.currentAge; age <= p.lifeExpectancy; age++) {
-      const working = age < p.retireAge;
-      const bridgePhase = !working && age < p.renditaAge;
-      const fondoPhase = !working && age >= p.renditaAge && age < p.pensionAge;
-      const pensionPhase = age >= p.pensionAge;
-      const targetPct = equityPctForAge(age, p) / 100;
-      const yearsElapsed = age - p.currentAge;
-      const ralOggi = p.ral * Math.pow(1 + p.ralGrowthPct / 100, yearsElapsed);
-      const speseBase = p.speseVive * Math.pow(1 + p.speseGrowthPct / 100, yearsElapsed);
-      const intervalliAttivi = (p.speseIntervalli || []).filter((s) => age >= s.startAge && age <= s.endAge);
-      const incrementoIntervalli = intervalliAttivi.reduce(
-        (sum, s) => sum + (s.type === "pct" ? p.speseVive * ((s.value || 0) / 100) : (s.value || 0)), 0
-      );
-      const speseOggi = speseBase + incrementoIntervalli;
-      const riduzionePacIntervalli = intervalliAttivi.reduce((sum, s) => {
-        if (!s.linkPac) return sum;
-        const incr = s.type === "pct" ? p.speseVive * ((s.value || 0) / 100) : (s.value || 0);
-        return sum + incr * ((s.reduzionePct ?? 100) / 100);
-      }, 0);
+  let fondoBal = p.fondoPensioneAttivo ? (p.fondoSaldoIniziale || 0) : 0;
+  let inpsMontante = p.inpsMontanteIniziale || 0;
+  let renditaFondoNetta = null;
+  let renditaLordaFondo = null;
+  let inpsNetta = null;
+  let inpsLordaFinale = null;
+  let anticipata64Lorda = null;
+  let depletionAge = null;
+  let bufferBreachAge = null;
+  let capitaleVersato = p.portfolioStart;
 
-      // --- fotografia dello stato all'età ESATTA, prima di qualunque versamento/prelievo/rendimento dell'anno ---
-      const totalPortfolioSnap = eqBal + boBal;
-      if (depletionAge === null && totalPortfolioSnap <= 0 && age > p.retireAge) depletionAge = age;
-      if (bufferBreachAge === null && totalPortfolioSnap < p.cuscinetto && age > p.retireAge) bufferBreachAge = age;
-      const entrateCorrenti = (age >= p.pensionAge ? (inpsNetta || 0) : 0) + (age >= p.renditaAge ? (renditaFondoNetta || 0) : 0);
-      const surplus = entrateCorrenti > speseOggi;
-      const spesaExtraAnno = (p.speseExtra || []).filter((s) => s.age === age).reduce((sum, s) => sum + (s.amount || 0), 0);
+  const fondoContribYears = p.renditaAge - Math.min(p.fondoStartAge, p.currentAge);
+  const aliquotaRendita = Math.max(9, 15 - 0.3 * Math.max(0, fondoContribYears - 15)) / 100;
 
-      rows.push({
-        age,
-        equity: Math.round(eqBal),
-        bond: Math.round(boBal),
-        totale: Math.round(totalPortfolioSnap),
-        fondo: Math.round(fondoBal),
-        montanteInps: Math.round(age <= p.pensionAge ? inpsMontante : 0),
-        capitaleVersato: Math.round(capitaleVersato),
-        speseAnnue: Math.round(speseOggi),
-        equityPct: totalPortfolioSnap > 0 ? Math.round((eqBal / totalPortfolioSnap) * 100) : 0,
-        surplus,
-        spesaExtra: spesaExtraAnno,
-        fase: working ? "attiva" : bridgePhase ? "ponte" : fondoPhase ? "fondo" : "pensione"
+  const totalBal = () => ASSET_KEYS.reduce((s, k) => s + bal[k], 0);
+
+  // preleva proporzionalmente dai 4 asset in base al peso attuale, tassando solo la plusvalenza di ciascuno
+  const withdraw = (amount) => {
+    const tot = totalBal();
+    if (amount <= 0 || tot <= 0) return;
+    let blendedTax = 0;
+    ASSET_KEYS.forEach((k) => {
+      const w = bal[k] / tot;
+      const gainFrac = bal[k] > 0 ? Math.max(0, (bal[k] - basis[k]) / bal[k]) : 0;
+      blendedTax += w * gainFrac * (taxRate[k] / 100);
+    });
+    const gross = amount / Math.max(0.01, 1 - blendedTax);
+    ASSET_KEYS.forEach((k) => {
+      const w = bal[k] / tot;
+      const wd = gross * w;
+      basis[k] -= basis[k] * (wd / Math.max(bal[k], 0.0001));
+      bal[k] -= wd;
+    });
+  };
+
+  // ribilancia verso il mix target: vende dagli asset in eccesso (tassando la plusvalenza), redistribuisce il netto sugli asset in difetto
+  const rebalance = (targetMix) => {
+    const tot = totalBal();
+    if (tot <= 0) return;
+    const diffs = {};
+    ASSET_KEYS.forEach((k) => { diffs[k] = bal[k] - tot * targetMix[k]; });
+    const overweight = ASSET_KEYS.filter((k) => diffs[k] > 1);
+    const underweight = ASSET_KEYS.filter((k) => diffs[k] < -1);
+    let netProceeds = 0;
+    overweight.forEach((k) => {
+      const sell = diffs[k];
+      const gainFrac = bal[k] > 0 ? Math.max(0, (bal[k] - basis[k]) / bal[k]) : 0;
+      const tax = sell * gainFrac * (taxRate[k] / 100);
+      basis[k] -= basis[k] * (sell / Math.max(bal[k], 0.0001));
+      bal[k] -= sell;
+      netProceeds += sell - tax;
+    });
+    const totalDeficit = underweight.reduce((s, k) => s - diffs[k], 0);
+    if (totalDeficit > 0 && netProceeds > 0) {
+      underweight.forEach((k) => {
+        const deficit = -diffs[k];
+        const buy = netProceeds * (deficit / totalDeficit);
+        bal[k] += buy; basis[k] += buy;
       });
+    }
+  };
 
-      // --- da qui in poi: attività dell'anno vissuto a questa età, che portano allo stato dell'età successiva ---
+  for (let age = p.currentAge; age <= p.lifeExpectancy; age++) {
+    const working = age < p.retireAge;
+    const bridgePhase = !working && age < p.renditaAge;
+    const fondoPhase = !working && age >= p.renditaAge && age < p.pensionAge;
+    const pensionPhase = age >= p.pensionAge;
+    const targetMix = targetMixForAge(age, p);
+    const yearsElapsed = age - p.currentAge;
+    const ralOggi = p.ral * Math.pow(1 + p.ralGrowthPct / 100, yearsElapsed);
+    const speseBase = p.speseVive * Math.pow(1 + p.speseGrowthPct / 100, yearsElapsed);
+    const intervalliAttivi = (p.speseIntervalli || []).filter((s) => age >= s.startAge && age <= s.endAge);
+    const incrementoIntervalli = intervalliAttivi.reduce(
+      (sum, s) => sum + (s.type === "pct" ? p.speseVive * ((s.value || 0) / 100) : (s.value || 0)), 0
+    );
+    const speseOggi = speseBase + incrementoIntervalli;
+    const riduzionePacIntervalli = intervalliAttivi.reduce((sum, s) => {
+      if (!s.linkPac) return sum;
+      const incr = s.type === "pct" ? p.speseVive * ((s.value || 0) / 100) : (s.value || 0);
+      return sum + incr * ((s.reduzionePct ?? 100) / 100);
+    }, 0);
 
-      // --- Fase attiva: versamenti già indirizzati verso il mix target del momento ---
-      if (working) {
-        const contribEffettivo = Math.max(0, p.annualContrib - riduzionePacIntervalli);
-        eqBal += contribEffettivo * targetPct; eqBasis += contribEffettivo * targetPct;
-        boBal += contribEffettivo * (1 - targetPct); boBasis += contribEffettivo * (1 - targetPct);
-        capitaleVersato += contribEffettivo;
+    // --- fotografia dello stato all'età ESATTA, prima di qualunque versamento/prelievo/rendimento dell'anno ---
+    const totalPortfolioSnap = totalBal();
+    if (depletionAge === null && totalPortfolioSnap <= 0 && age > p.retireAge) depletionAge = age;
+    if (bufferBreachAge === null && totalPortfolioSnap < p.cuscinetto && age > p.retireAge) bufferBreachAge = age;
+    const entrateCorrenti = (age >= p.pensionAge ? (inpsNetta || 0) : 0) + (age >= p.renditaAge ? (renditaFondoNetta || 0) : 0);
+    const surplus = entrateCorrenti > speseOggi;
+    const spesaExtraAnno = (p.speseExtra || []).filter((s) => s.age === age).reduce((sum, s) => sum + (s.amount || 0), 0);
 
-        if (p.fondoPensioneAttivo) {
-          const tfr = ralOggi * (p.tfrPct / 100);
-          const contribAzienda = ralOggi * (p.datorePct / 100);
-          const contribLavoratore = ralOggi * (p.dipendentePct / 100);
-          const bonusProduzione = ralOggi * (p.bonusProduzionePct / 100);
-          fondoBal += tfr + contribAzienda + contribLavoratore + bonusProduzione;
-        }
+    rows.push({
+      age,
+      azioni: Math.round(bal.azioni),
+      obbligazioni: Math.round(bal.obbligazioni),
+      oro: Math.round(bal.oro),
+      bitcoin: Math.round(bal.bitcoin),
+      totale: Math.round(totalPortfolioSnap),
+      fondo: Math.round(fondoBal),
+      montanteInps: Math.round(age <= p.pensionAge ? inpsMontante : 0),
+      capitaleVersato: Math.round(capitaleVersato),
+      speseAnnue: Math.round(speseOggi),
+      surplus,
+      spesaExtra: spesaExtraAnno,
+      fase: working ? "attiva" : bridgePhase ? "ponte" : fondoPhase ? "fondo" : "pensione"
+    });
 
-        inpsMontante += ralOggi * (p.inpsAliquota / 100);
+    // --- da qui in poi: attività dell'anno vissuto a questa età, che portano allo stato dell'età successiva ---
+
+    if (working) {
+      const pacOggi = p.annualContrib * Math.pow(1 + (p.pacGrowthPct || 0) / 100, yearsElapsed);
+      const contribEffettivo = Math.max(0, pacOggi - riduzionePacIntervalli);
+      ASSET_KEYS.forEach((k) => { bal[k] += contribEffettivo * targetMix[k]; basis[k] += contribEffettivo * targetMix[k]; });
+      capitaleVersato += contribEffettivo;
+
+      if (p.fondoPensioneAttivo) {
+        const tfr = ralOggi * (p.tfrPct / 100);
+        const contribAzienda = ralOggi * (p.datorePct / 100);
+        const contribLavoratore = ralOggi * (p.dipendentePct / 100);
+        const bonusProduzione = ralOggi * (p.bonusProduzionePct / 100);
+        fondoBal += tfr + contribAzienda + contribLavoratore + bonusProduzione;
       }
-
-      // --- Fase ponte: eventuale versamento extra al fondo pensione + prelievo spese ---
-      if (bridgePhase) {
-        const extraFondo = p.fondoPensioneAttivo ? p.contribFondoPostLavoro : 0;
-        withdraw(speseOggi + extraFondo);
-        if (p.fondoPensioneAttivo) fondoBal += p.contribFondoPostLavoro;
-      }
-
-      // --- Da renditaAge: il fondo pensione inizia a erogare la rendita ---
-      if (p.fondoPensioneAttivo && age === p.renditaAge) {
-        const years = Math.max(1, p.lifeExpectancy - p.renditaAge);
-        const factor = annuityFactor(years, p.fondoReturn / 100);
-        renditaLordaFondo = fondoBal / factor;
-        renditaFondoNetta = renditaLordaFondo * (1 - aliquotaRendita);
-      }
-      // --- decumulo del fondo: la rendita viene erogata ogni anno finché c'è residuo ---
-      if (renditaLordaFondo && fondoBal > 0) {
-        fondoBal = Math.max(0, fondoBal - renditaLordaFondo);
-      }
-
-      // --- Fase fondo pensione attivo, INPS non ancora ---
-      if (fondoPhase) {
-        withdraw(Math.max(0, speseOggi - (renditaFondoNetta || 0)));
-      }
-
-      // --- Da pensionAge: arriva anche l'INPS ---
-      if (age === 64 && anticipata64Lorda === null) {
-        anticipata64Lorda = inpsMontante * (coeffTrasformazione(64) / 100);
-      }
-      if (age === p.pensionAge) {
-        const coeff = coeffTrasformazione(age) / 100;
-        const inpsLorda = inpsMontante * coeff;
-        inpsLordaFinale = inpsLorda;
-        inpsNetta = nettoPensioneInps(inpsLorda, p.addizionaliPct);
-      }
-      if (pensionPhase) {
-        const entrate = (inpsNetta || 0) + (renditaFondoNetta || 0);
-        withdraw(Math.max(0, speseOggi - entrate));
-      }
-
-      // --- spese straordinarie una tantum (auto, ristrutturazione, ecc.), prelevate dal portafoglio in proporzione al mix corrente ---
-      if (spesaExtraAnno > 0) withdraw(spesaExtraAnno);
-
-      // --- crescita annua: ogni asset compone al proprio rendimento ---
-      if (eqBal > 0) eqBal *= 1 + p.equityReturn / 100;
-      if (boBal > 0) boBal *= 1 + p.bondReturn / 100;
-      if (fondoBal > 0) fondoBal *= 1 + p.fondoReturn / 100;
-      if (age < p.pensionAge) inpsMontante *= 1 + p.inpsRivalutazione / 100;
-
-      eqBal = Math.max(eqBal, 0);
-      boBal = Math.max(boBal, 0);
-
-      // --- ribilanciamento annuo verso il mix target, con tassazione sulla vendita ---
-      rebalance(targetPct);
-      eqBal = Math.max(eqBal, 0);
-      boBal = Math.max(boBal, 0);
+      inpsMontante += ralOggi * (p.inpsAliquota / 100);
     }
 
-    const surplusAge = rows.find((r) => r.surplus)?.age ?? null;
+    if (bridgePhase) {
+      const extraFondo = p.fondoPensioneAttivo ? p.contribFondoPostLavoro : 0;
+      withdraw(speseOggi + extraFondo);
+      if (p.fondoPensioneAttivo) fondoBal += p.contribFondoPostLavoro;
+    }
 
-    const ASSEGNO_SOCIALE_ANNUO_2026 = 7101;
-    const SOGLIA_ANTICIPATA_64_ANNUA_2026 = 20842;
-    const okVecchiaia = inpsLordaFinale !== null && inpsLordaFinale >= ASSEGNO_SOCIALE_ANNUO_2026;
-    const okAnticipata64 = anticipata64Lorda !== null && anticipata64Lorda >= SOGLIA_ANTICIPATA_64_ANNUA_2026;
+    if (p.fondoPensioneAttivo && age === p.renditaAge) {
+      const years = Math.max(1, p.lifeExpectancy - p.renditaAge);
+      const factor = annuityFactor(years, p.fondoReturn / 100);
+      renditaLordaFondo = fondoBal / factor;
+      renditaFondoNetta = renditaLordaFondo * (1 - aliquotaRendita);
+    }
+    if (renditaLordaFondo && fondoBal > 0) {
+      fondoBal = Math.max(0, fondoBal - renditaLordaFondo);
+    }
 
-    return {
-      rows, depletionAge, bufferBreachAge, renditaFondoNetta, renditaLordaFondo, inpsNetta, aliquotaRendita, surplusAge,
-      inpsLordaFinale, anticipata64Lorda, okVecchiaia, okAnticipata64,
-      ASSEGNO_SOCIALE_ANNUO_2026, SOGLIA_ANTICIPATA_64_ANNUA_2026
-    };
+    if (fondoPhase) {
+      withdraw(Math.max(0, speseOggi - (renditaFondoNetta || 0)));
+    }
+
+    if (age === 64 && anticipata64Lorda === null) {
+      anticipata64Lorda = inpsMontante * (coeffTrasformazione(64) / 100);
+    }
+    if (age === p.pensionAge) {
+      const coeff = coeffTrasformazione(age) / 100;
+      const inpsLorda = inpsMontante * coeff;
+      inpsLordaFinale = inpsLorda;
+      inpsNetta = nettoPensioneInps(inpsLorda, p.addizionaliPct);
+    }
+    if (pensionPhase) {
+      const entrate = (inpsNetta || 0) + (renditaFondoNetta || 0);
+      withdraw(Math.max(0, speseOggi - entrate));
+    }
+
+    if (spesaExtraAnno > 0) withdraw(spesaExtraAnno);
+
+    // --- crescita annua: ogni asset compone al proprio rendimento (fisso o estratto casualmente, a seconda di getReturns) ---
+    const r = getReturns(age);
+    ASSET_KEYS.forEach((k) => { if (bal[k] > 0) bal[k] *= 1 + r[k] / 100; });
+    if (fondoBal > 0) fondoBal *= 1 + p.fondoReturn / 100;
+    if (age < p.pensionAge) inpsMontante *= 1 + p.inpsRivalutazione / 100;
+
+    ASSET_KEYS.forEach((k) => { bal[k] = Math.max(bal[k], 0); });
+
+    rebalance(targetMix);
+    ASSET_KEYS.forEach((k) => { bal[k] = Math.max(bal[k], 0); });
+  }
+
+  const surplusAge = rows.find((r) => r.surplus)?.age ?? null;
+
+  const ASSEGNO_SOCIALE_ANNUO_2026 = 7101;
+  const SOGLIA_ANTICIPATA_64_ANNUA_2026 = 20842;
+  const okVecchiaia = inpsLordaFinale !== null && inpsLordaFinale >= ASSEGNO_SOCIALE_ANNUO_2026;
+  const okAnticipata64 = anticipata64Lorda !== null && anticipata64Lorda >= SOGLIA_ANTICIPATA_64_ANNUA_2026;
+
+  return {
+    rows, depletionAge, bufferBreachAge, renditaFondoNetta, renditaLordaFondo, inpsNetta, aliquotaRendita, surplusAge,
+    inpsLordaFinale, anticipata64Lorda, okVecchiaia, okAnticipata64,
+    ASSEGNO_SOCIALE_ANNUO_2026, SOGLIA_ANTICIPATA_64_ANNUA_2026
+  };
+}
+
+function useSimulation(p) {
+  return useMemo(() => {
+    const getReturns = () => ({
+      azioni: p.equityReturn, obbligazioni: p.bondReturn, oro: p.oroReturn, bitcoin: p.bitcoinReturn
+    });
+    return simulateOnePath(p, getReturns);
+  }, [p]);
+}
+
+const N_SIMULAZIONI = 300;
+
+function useMonteCarlo(p) {
+  return useMemo(() => {
+    const nYears = p.lifeExpectancy - p.currentAge + 1;
+    const allTotali = Array.from({ length: nYears }, () => []);
+    for (let i = 0; i < N_SIMULAZIONI; i++) {
+      const getReturns = () => ({
+        azioni: Math.max(randNormal(p.equityReturn, p.azioniVol), -90),
+        obbligazioni: Math.max(randNormal(p.bondReturn, p.obbligazioniVol), -90),
+        oro: Math.max(randNormal(p.oroReturn, p.oroVol), -90),
+        bitcoin: Math.max(randNormal(p.bitcoinReturn, p.bitcoinVol), -90),
+      });
+      const { rows } = simulateOnePath(p, getReturns);
+      rows.forEach((r, idx) => allTotali[idx].push(r.totale));
+    }
+    return allTotali.map((vals, idx) => {
+      const sorted = [...vals].sort((a, b) => a - b);
+      const p25 = percentile(sorted, 0.25);
+      const p75 = percentile(sorted, 0.75);
+      return {
+        age: p.currentAge + idx,
+        p25: Math.round(p25),
+        median: Math.round(percentile(sorted, 0.5)),
+        p75: Math.round(p75),
+        banda: Math.round(Math.max(0, p75 - p25)),
+      };
+    });
   }, [p]);
 }
 
@@ -268,25 +342,134 @@ function StackedRefLabel({ viewBox, value, fill, yOffset }) {
   );
 }
 
+const LINE_MARKERS = {
+  fondo: { symbol: "square", offset: 0 },
+  montanteInps: { symbol: "triangle", offset: 2 },
+  capitaleVersato: { symbol: "diamond", offset: 3 },
+  mcP75: { symbol: "cross", offset: 2 },
+  mcMedian: { symbol: "star", offset: 1 },
+  mcP25: { symbol: "wye", offset: 3 },
+  speseAnnue: { symbol: "ring", offset: 0 },
+};
+
+function MarkerSymbol({ symbol, cx, cy, color, size = 7 }) {
+  if (symbol === "ring") {
+    return (
+      <circle
+        cx={cx}
+        cy={cy}
+        r={size / 2}
+        fill="#FFFFFF"
+        stroke={color}
+        strokeWidth={1.8}
+      />
+    );
+  }
+  return (
+    <Symbols
+      type={symbol}
+      cx={cx}
+      cy={cy}
+      size={size}
+      sizeType="diameter"
+      fill={color}
+      stroke="#FFFFFF"
+      strokeWidth={0.8}
+    />
+  );
+}
+
+function makeLineDot(dataKey, color, step = 4) {
+  const cfg = LINE_MARKERS[dataKey];
+  if (!cfg) return false;
+  return (dotProps) => {
+    const { cx, cy, index, value } = dotProps;
+    if (cx == null || cy == null || value == null || Number.isNaN(cx) || Number.isNaN(cy)) return null;
+    if (index % step !== cfg.offset) return null;
+    return <MarkerSymbol key={`dot-${dataKey}-${index}`} symbol={cfg.symbol} cx={cx} cy={cy} color={color} size={7.5} />;
+  };
+}
+
+function makeLineActiveDot(dataKey, color) {
+  const cfg = LINE_MARKERS[dataKey];
+  if (!cfg) return true;
+  return (dotProps) => {
+    const { cx, cy, index, value } = dotProps;
+    if (cx == null || cy == null || value == null || Number.isNaN(cx) || Number.isNaN(cy)) return null;
+    return <MarkerSymbol key={`adot-${dataKey}-${index}`} symbol={cfg.symbol} cx={cx} cy={cy} color={color} size={10} />;
+  };
+}
+
+function ChartLegend({ payload }) {
+  if (!payload || payload.length === 0) return null;
+  return (
+    <ul
+      style={{
+        display: "flex",
+        flexWrap: "wrap",
+        justifyContent: "center",
+        gap: "6px 14px",
+        listStyle: "none",
+        margin: 0,
+        padding: "8px 8px 2px",
+        fontSize: 10.5,
+        fontFamily: "Helvetica Neue, Arial, sans-serif",
+        color: "#1D2B28",
+        lineHeight: 1.5,
+      }}
+    >
+      {payload.map((entry) => {
+        const key = entry.dataKey;
+        const marker = LINE_MARKERS[key];
+        const strokeDasharray = entry.payload?.strokeDasharray;
+        const fill = entry.payload?.fill;
+        const stroke = entry.color || entry.payload?.stroke || "#1D2B28";
+        return (
+          <li key={String(key)} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <svg width={20} height={12} style={{ flexShrink: 0, overflow: "visible" }}>
+              {marker ? (
+                <>
+                  <line
+                    x1={0}
+                    y1={6}
+                    x2={20}
+                    y2={6}
+                    stroke={stroke}
+                    strokeWidth={entry.payload?.strokeWidth || 1.8}
+                    strokeDasharray={strokeDasharray}
+                  />
+                  <MarkerSymbol symbol={marker.symbol} cx={10} cy={6} color={stroke} size={7.5} />
+                </>
+              ) : (
+                <rect x={2} y={2} width={16} height={8} rx={1} fill={fill || stroke} stroke={stroke} strokeWidth={1.2} />
+              )}
+            </svg>
+            <span>{entry.value}</span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function NumberField({ label, value, onChange, step = 1, suffix = "" }) {
   const [text, setText] = useState(String(value));
 
   useEffect(() => {
-    // se il valore esterno cambia per motivi diversi da quanto sto digitando, risincronizzo
     if (parseFloat(text) !== value) setText(String(value));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
 
   const handleChange = (e) => {
     const v = e.target.value;
-    setText(v); // permette la casella vuota mentre si digita, senza forzare 0
+    setText(v);
     if (v === "" || v === "-") return;
     const num = parseFloat(v);
     if (!isNaN(num)) onChange(num);
   };
 
   const handleBlur = () => {
-    if (text === "" || isNaN(parseFloat(text))) setText(String(value)); // torna all'ultimo valore valido se lasci vuoto
+    if (text === "" || isNaN(parseFloat(text))) setText(String(value));
   };
 
   return (
@@ -300,45 +483,56 @@ function NumberField({ label, value, onChange, step = 1, suffix = "" }) {
   );
 }
 
-const STORAGE_KEY = "simulazione-pensione-v1";
+const STORAGE_KEY = "simulazione-pensione-v2";
 const DEFAULT_PARAMS = {
-    currentAge: 26,
-    retireAge: 48,
-    renditaAge: 68,
-    pensionAge: 68,
-    lifeExpectancy: 90,
-    portfolioStart: 0,
-    equityPctStart: 75,
-    annualContrib: 3600,
-    equityReturn: 5,
-    bondReturn: 1,
-    glideYears: 5,
-    equityPctRetirement: 50,
-    ral: 30000,
-    ralGrowthPct: 0,
-    tfrPct: 6.9,
-    datorePct: 1.55,
-    dipendentePct: 2,
-    bonusProduzionePct: 5,
-    fondoPensioneAttivo: true,
-    fondoReturn: 2,
-    fondoStartAge: 26,
-    fondoSaldoIniziale: 0,
-    contribFondoPostLavoro: 0,
-    speseVive: 12000,
-    speseGrowthPct: 0,
-    cuscinetto: 10000,
-    taxEquity: 26,
-    taxBond: 20,
-    inpsAliquota: 33,
-    inpsMontanteIniziale: 0,
-    inpsRivalutazione: 1,
-    addizionaliPct: 2,
-    speseExtra: [],
-    speseIntervalli: [
-      { id: 1, startAge: 32, endAge: 50, type: "abs", value: 4000, label: "Intervallo 1", linkPac: true, reduzionePct: 100 },
-      { id: 2, startAge: 51, endAge: 60, type: "abs", value: 4000, label: "Intervallo 2", linkPac: true, reduzionePct: 100 },
-    ],
+  currentAge: 33,
+  retireAge: 48,
+  renditaAge: 68,
+  pensionAge: 68,
+  lifeExpectancy: 90,
+  portfolioStart: 45000,
+  equityPctStart: 75,
+  annualContrib: 15000,
+  pacGrowthPct: 0,
+  equityReturn: 5,
+  bondReturn: 1,
+  azioniVol: 16,
+  obbligazioniVol: 5,
+  glideYears: 5,
+  equityPctRetirement: 50,
+  oroPct: 10,
+  bitcoinPct: 5,
+  oroReturn: 1,
+  bitcoinReturn: 8,
+  oroVol: 15,
+  bitcoinVol: 65,
+  ral: 52000,
+  ralGrowthPct: 0,
+  tfrPct: 6.9,
+  datorePct: 1.55,
+  dipendentePct: 2,
+  bonusProduzionePct: 5,
+  fondoPensioneAttivo: true,
+  fondoReturn: 2,
+  fondoStartAge: 32,
+  fondoSaldoIniziale: 5000,
+  contribFondoPostLavoro: 0,
+  speseVive: 20000,
+  speseGrowthPct: 0,
+  cuscinetto: 50000,
+  taxEquity: 26,
+  taxBond: 12.5,
+  taxOro: 26,
+  taxBitcoin: 26,
+  inpsAliquota: 33,
+  inpsMontanteIniziale: 80000,
+  inpsRivalutazione: 1,
+  addizionaliPct: 2,
+  speseExtra: [],
+  speseIntervalli: [
+    { id: 1, startAge: 39, endAge: 50, type: "abs", value: 4000, label: "Figlio 1", linkPac: true, reduzionePct: 100 },
+    { id: 2, startAge: 41, endAge: 52, type: "abs", value: 4000, label: "Figlio 2", linkPac: true, reduzionePct: 100 },
+  ],
 };
 
 function loadInitialParams() {
@@ -354,6 +548,7 @@ function loadInitialParams() {
 export default function App() {
   const [p, setP] = useState(loadInitialParams);
   const [importError, setImportError] = useState("");
+  const [mergePortfolio, setMergePortfolio] = useState(false);
 
   useEffect(() => {
     try {
@@ -423,9 +618,18 @@ export default function App() {
   }));
 
   const sim = useSimulation(p);
+  const mc = useMonteCarlo(p);
+  const chartData = useMemo(() => {
+    const byAge = new Map(mc.map((m) => [m.age, m]));
+    return sim.rows.map((r) => {
+      const m = byAge.get(r.age);
+      return { ...r, mcP25: m?.p25, mcMedian: m?.median, mcP75: m?.p75 };
+    });
+  }, [sim.rows, mc]);
   const sostenibile = (sim.bufferBreachAge === null || sim.bufferBreachAge >= p.lifeExpectancy)
     && (sim.depletionAge === null || sim.depletionAge >= p.lifeExpectancy);
   const glideStartAge = p.retireAge - p.glideYears;
+  const totalAltPct = p.oroPct + p.bitcoinPct;
 
   return (
     <div className="wrap">
@@ -533,9 +737,34 @@ export default function App() {
       </div>
 
       <div className="chart-box">
-        <div className="chart-title">Portafoglio personale (mix dinamico azioni/obblig.-oro) nel tempo — la linea grigia punteggiata è quanto hai versato di tasca tua, senza rendimenti: la distanza dalla curva colorata è l'effetto della composizione</div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap", padding: "0 14px 8px" }}>
+          <div className="chart-title" style={{ padding: 0, flex: "1 1 320px" }}>
+            {mergePortfolio
+              ? "Portafoglio personale nel tempo (asset class unite): linee magenta = Montecarlo (mediana come linea unica del portafoglio, 25° e 75° percentile). La linea grigia punteggiata è quanto hai versato di tasca tua, senza rendimenti."
+              : "Portafoglio personale nel tempo: aree = scenario a rendimenti attesi fissi, linee magenta = Montecarlo (mediana, 25° e 75° percentile). La linea grigia punteggiata è quanto hai versato di tasca tua, senza rendimenti."}
+          </div>
+          <button
+            type="button"
+            onClick={() => setMergePortfolio((v) => !v)}
+            aria-pressed={mergePortfolio}
+            style={{
+              border: "1px solid #12332C",
+              background: mergePortfolio ? "#12332C" : "#FBFAF6",
+              color: mergePortfolio ? "#F5F3EE" : "#12332C",
+              borderRadius: 3,
+              padding: "6px 12px",
+              fontFamily: "Helvetica Neue, Arial, sans-serif",
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {mergePortfolio ? "✓ Asset class unite (mostra dettaglio)" : "Unisci asset class (solo mediana)"}
+          </button>
+        </div>
         <ResponsiveContainer width="100%" height={420}>
-          <ComposedChart data={sim.rows} margin={{ top: 92, right: 18, left: 0, bottom: 4 }}>
+          <ComposedChart data={chartData} margin={{ top: 92, right: 18, left: 0, bottom: 4 }}>
             <CartesianGrid stroke="#EAE5D8" />
             <XAxis dataKey="age" tick={{ fontSize: 11, fontFamily: "Helvetica Neue" }} />
             <YAxis yAxisId="left" tick={{ fontSize: 11, fontFamily: "Helvetica Neue" }} tickFormatter={(v) => `${Math.round(v / 1000)}k`} />
@@ -547,13 +776,22 @@ export default function App() {
               itemStyle={{ fontSize: 11, whiteSpace: "normal", lineHeight: 1.3 }}
               labelStyle={{ fontSize: 11.5, fontWeight: 600 }}
             />
-            <Legend verticalAlign="bottom" wrapperStyle={{ fontSize: 10.5, fontFamily: "Helvetica Neue", paddingTop: 8, lineHeight: 1.6 }} iconSize={9} />
-            <Area yAxisId="left" type="monotone" dataKey="equity" name="Quota azionaria" stackId="1" fill="#12332CB0" stroke="#12332C" strokeWidth={1.5} />
-            <Area yAxisId="left" type="monotone" dataKey="bond" name="Quota obblig./oro" stackId="1" fill="#B8862B55" stroke="#B8862B" strokeWidth={1.5} />
-            <Line yAxisId="left" type="monotone" dataKey="fondo" name="Fondo pensione (accumulo)" stroke="#7A3B2E" strokeWidth={2} dot={false} />
-            <Line yAxisId="left" type="monotone" dataKey="montanteInps" name="Montante contributivo INPS" stroke="#3B5A8A" strokeWidth={2} strokeDasharray="4 2" dot={false} />
-            <Line yAxisId="left" type="monotone" dataKey="capitaleVersato" name="Capitale versato (senza rendimenti)" stroke="#6B655A" strokeWidth={1.5} strokeDasharray="1 3" dot={false} />
-            <Line yAxisId="right" type="monotone" dataKey="speseAnnue" name="Spese vive annue (asse destro)" stroke="#8A5A00" strokeWidth={1.5} strokeDasharray="6 2" dot={false} />
+            <Legend verticalAlign="bottom" content={<ChartLegend />} />
+            {!mergePortfolio && (
+              <>
+                <Area yAxisId="left" type="monotone" dataKey="azioni" name="Azioni" stackId="1" fill="#12332CB0" stroke="#12332C" strokeWidth={1.5} />
+                <Area yAxisId="left" type="monotone" dataKey="obbligazioni" name="Obbligazioni" stackId="1" fill="#B8862B55" stroke="#B8862B" strokeWidth={1.5} />
+                <Area yAxisId="left" type="monotone" dataKey="oro" name="Oro" stackId="1" fill="#D4B04688" stroke="#B08A2E" strokeWidth={1.5} />
+                <Area yAxisId="left" type="monotone" dataKey="bitcoin" name="Bitcoin" stackId="1" fill="#7A4CA033" stroke="#7A4CA0" strokeWidth={1.5} />
+              </>
+            )}
+            <Line yAxisId="left" type="monotone" dataKey="fondo" name="Fondo pensione (accumulo)" stroke="#7A3B2E" strokeWidth={2} dot={makeLineDot("fondo", "#7A3B2E")} activeDot={makeLineActiveDot("fondo", "#7A3B2E")} />
+            <Line yAxisId="left" type="monotone" dataKey="montanteInps" name="Montante contributivo INPS" stroke="#3B5A8A" strokeWidth={2} strokeDasharray="4 2" dot={makeLineDot("montanteInps", "#3B5A8A")} activeDot={makeLineActiveDot("montanteInps", "#3B5A8A")} />
+            <Line yAxisId="left" type="monotone" dataKey="capitaleVersato" name="Capitale versato (senza rendimenti)" stroke="#6B655A" strokeWidth={1.5} strokeDasharray="1 3" dot={makeLineDot("capitaleVersato", "#6B655A")} activeDot={makeLineActiveDot("capitaleVersato", "#6B655A")} />
+            <Line yAxisId="left" type="monotone" dataKey="mcP75" name="Montecarlo 75° percentile" stroke="#C2185B" strokeWidth={1.5} strokeDasharray="5 3" dot={makeLineDot("mcP75", "#C2185B")} activeDot={makeLineActiveDot("mcP75", "#C2185B")} />
+            <Line yAxisId="left" type="monotone" dataKey="mcMedian" name="Montecarlo mediana" stroke="#C2185B" strokeWidth={2.5} dot={makeLineDot("mcMedian", "#C2185B")} activeDot={makeLineActiveDot("mcMedian", "#C2185B")} />
+            <Line yAxisId="left" type="monotone" dataKey="mcP25" name="Montecarlo 25° percentile" stroke="#C2185B" strokeWidth={1.5} strokeDasharray="5 3" dot={makeLineDot("mcP25", "#C2185B")} activeDot={makeLineActiveDot("mcP25", "#C2185B")} />
+            <Line yAxisId="right" type="monotone" dataKey="speseAnnue" name="Spese vive annue (asse destro)" stroke="#8A5A00" strokeWidth={1.5} strokeDasharray="6 2" dot={makeLineDot("speseAnnue", "#8A5A00")} activeDot={makeLineActiveDot("speseAnnue", "#8A5A00")} />
             <ReferenceLine yAxisId="left" x={p.retireAge} stroke="#8A8578" strokeDasharray="3 3"
               label={<StackedRefLabel value="Stop lavoro" fill="#5C6B67" yOffset={4} />} />
             <ReferenceLine yAxisId="left" x={p.renditaAge} stroke="#8A8578" strokeDasharray="3 3"
@@ -568,6 +806,9 @@ export default function App() {
             ))}
           </ComposedChart>
         </ResponsiveContainer>
+        <div className="note" style={{ margin: "0 14px 14px" }}>
+          Le tre linee magenta sono il Montecarlo ({N_SIMULAZIONI} simulazioni con rendimenti casuali annui): mediana (continua) e 25°/75° percentile (tratteggiate) del portafoglio personale totale. In metà degli scenari il portafoglio a quell'età cade tra le due linee tratteggiate; l'altra metà è sopra o sotto. Ogni anno ogni asset estrae un rendimento da una distribuzione normale centrata sul rendimento atteso, con la volatilità impostata sotto, indipendente tra i 4 asset (nessuna correlazione, es. tra azioni e bitcoin nelle crisi). Fondo pensione e INPS restano deterministici. {mergePortfolio ? "In questa vista con asset class unite la mediana Montecarlo funge da linea unica del portafoglio personale (le aree deterministiche sono nascoste)." : "Le aree colorate sono lo scenario a rendimenti attesi fissi, quindi non coincidono con la mediana."}
+        </div>
       </div>
 
       <details open>
@@ -577,20 +818,37 @@ export default function App() {
           <NumberField label="Età stop lavoro" value={p.retireAge} onChange={set("retireAge")} />
           <NumberField label="Portafoglio iniziale totale" value={p.portfolioStart} onChange={set("portfolioStart")} suffix="€" />
           <NumberField label="PAC totale annuo" value={p.annualContrib} onChange={set("annualContrib")} suffix="€" />
-          <NumberField label="Rendimento reale azioni" value={p.equityReturn} onChange={set("equityReturn")} step={0.1} suffix="%" />
-          <NumberField label="Rendimento reale obblig./oro" value={p.bondReturn} onChange={set("bondReturn")} step={0.1} suffix="%" />
+          <NumberField label="Crescita reale PAC" value={p.pacGrowthPct} onChange={set("pacGrowthPct")} step={0.1} suffix="%/anno" />
+        </div>
+        <div className="note">
+          Crescita percentuale annua del PAC, composta anno su anno dal valore impostato sopra. Essendo il modello in termini reali, è una crescita sopra l'inflazione: 0% tiene il PAC costante in potere d'acquisto, mentre un valore positivo simula versamenti che aumentano più dei prezzi (es. scatti di carriera). Se vuoi legarlo agli aumenti di stipendio, usa lo stesso valore della crescita reale della RAL. Le riduzioni "collegate al PAC" delle spese a intervalli si sottraggono al PAC già cresciuto.
         </div>
       </details>
 
       <details open>
-        <summary>Asset allocation dinamica</summary>
+        <summary>Asset allocation dettagliata</summary>
         <div className="group">
-          <NumberField label="% azionario in accumulo" value={p.equityPctStart} onChange={set("equityPctStart")} suffix="%" />
+          <NumberField label="% azionario in accumulo (su azioni+obblig.)" value={p.equityPctStart} onChange={set("equityPctStart")} suffix="%" />
           <NumberField label="% azionario a fine carriera" value={p.equityPctRetirement} onChange={set("equityPctRetirement")} suffix="%" />
           <NumberField label="Anni prima dello stop per iniziare il ribilancio" value={p.glideYears} onChange={set("glideYears")} />
+          <NumberField label="% Oro (sleeve fissa)" value={p.oroPct} onChange={set("oroPct")} suffix="%" />
+          <NumberField label="% Bitcoin (sleeve fissa)" value={p.bitcoinPct} onChange={set("bitcoinPct")} suffix="%" />
         </div>
         <div className="note">
-          Il portafoglio è un unico patrimonio ribilanciato ogni anno sul mix target: fino a {glideStartAge} anni resta al {p.equityPctStart}% azionario, poi scivola linearmente fino al {p.equityPctRetirement}% raggiunto a {p.retireAge} anni (stop lavoro), e resta lì per tutta la fase di decumulo. Il rendimento e la tassazione di ogni anno vengono calcolati come media pesata tra azionario e obbligazionario/oro in base al mix di quell'anno.
+          Oro e Bitcoin restano due quote fisse del portafoglio (di default 10% e 5%), che non seguono il glide path — il restante {100 - totalAltPct}% si divide tra azioni e obbligazioni secondo la % azionaria e il glide. Il portafoglio è ribilanciato ogni anno sul mix target di tutti e 4 gli asset, vendendo dagli asset in eccesso (con tassazione sulla plusvalenza) per riportare gli asset in difetto al peso corretto.
+        </div>
+        <div className="group">
+          <NumberField label="Rendimento reale atteso azioni" value={p.equityReturn} onChange={set("equityReturn")} step={0.1} suffix="%" />
+          <NumberField label="Volatilità azioni (per Montecarlo)" value={p.azioniVol} onChange={set("azioniVol")} step={0.5} suffix="%" />
+          <NumberField label="Rendimento reale atteso obbligazioni" value={p.bondReturn} onChange={set("bondReturn")} step={0.1} suffix="%" />
+          <NumberField label="Volatilità obbligazioni" value={p.obbligazioniVol} onChange={set("obbligazioniVol")} step={0.5} suffix="%" />
+          <NumberField label="Rendimento reale atteso oro" value={p.oroReturn} onChange={set("oroReturn")} step={0.1} suffix="%" />
+          <NumberField label="Volatilità oro" value={p.oroVol} onChange={set("oroVol")} step={0.5} suffix="%" />
+          <NumberField label="Rendimento reale atteso bitcoin" value={p.bitcoinReturn} onChange={set("bitcoinReturn")} step={0.5} suffix="%" />
+          <NumberField label="Volatilità bitcoin" value={p.bitcoinVol} onChange={set("bitcoinVol")} step={1} suffix="%" />
+        </div>
+        <div className="note">
+          I rendimenti attesi guidano il grafico principale (scenario centrale, senza casualità). Le volatilità servono solo al grafico Montecarlo qui sopra: più alta la volatilità, più larga la forchetta 25°-75° percentile. Il bitcoin ha volatilità storicamente altissima (60-80% annuo) e nessuno storico lungo su cui basare stime affidabili di rendimento reale atteso — trattalo come la componente più speculativa e incerta del portafoglio, non come un asset "core".
         </div>
       </details>
 
@@ -694,7 +952,7 @@ export default function App() {
                 </div>
               </label>
               <div style={{ flex: "0 0 130px" }}>
-                <NumberField label={s.type === "pct" ? "Incremento" : "Incremento"} value={s.value} onChange={(v) => updateSpesaIntervallo(s.id, "value", v)} suffix={s.type === "pct" ? "%" : "€/anno"} />
+                <NumberField label="Incremento" value={s.value} onChange={(v) => updateSpesaIntervallo(s.id, "value", v)} suffix={s.type === "pct" ? "%" : "€/anno"} />
               </div>
               <button
                 onClick={() => updateSpesaIntervallo(s.id, "linkPac", !s.linkPac)}
@@ -777,7 +1035,7 @@ export default function App() {
           </button>
         </div>
         <div className="note">
-          Ogni spesa viene prelevata dal portafoglio personale in proporzione al mix azionario/obbligazionario del momento (stessa logica dei prelievi ordinari), tassando solo la plusvalenza venduta. Importi già in potere d'acquisto di oggi: essendo il modello interamente in termini reali, non serve gonfiarli per l'inflazione futura — se pensi che un'auto oggi costi 30.000€, inserisci 30.000€ anche per tra 10 anni.
+          Ogni spesa viene prelevata dal portafoglio personale in proporzione al mix di quell'anno (stessa logica dei prelievi ordinari), tassando solo la plusvalenza venduta. Importi già in potere d'acquisto di oggi: essendo il modello interamente in termini reali, non serve gonfiarli per l'inflazione futura — se pensi che un'auto oggi costi 30.000€, inserisci 30.000€ anche per tra 10 anni.
         </div>
       </details>
 
@@ -789,13 +1047,15 @@ export default function App() {
           <NumberField label="Cuscinetto minimo sempre mantenuto" value={p.cuscinetto} onChange={set("cuscinetto")} suffix="€" />
           <NumberField label="Speranza di vita" value={p.lifeExpectancy} onChange={set("lifeExpectancy")} />
           <NumberField label="Tassazione plusvalenze azioni" value={p.taxEquity} onChange={set("taxEquity")} step={0.5} suffix="%" />
-          <NumberField label="Tassazione plusvalenze obblig./oro" value={p.taxBond} onChange={set("taxBond")} step={0.5} suffix="%" />
+          <NumberField label="Tassazione plusvalenze obbligazioni" value={p.taxBond} onChange={set("taxBond")} step={0.5} suffix="%" />
+          <NumberField label="Tassazione plusvalenze oro" value={p.taxOro} onChange={set("taxOro")} step={0.5} suffix="%" />
+          <NumberField label="Tassazione plusvalenze bitcoin" value={p.taxBitcoin} onChange={set("taxBitcoin")} step={0.5} suffix="%" />
         </div>
         <div className="note">
           Il modello lavora già interamente in termini reali (rendimenti al netto inflazione, valori in potere d'acquisto di oggi): questi due campi non "aggiungono" inflazione, ma una crescita reale — cioè sopra l'inflazione — nel tempo. Per la RAL rappresenta scatti/avanzamenti di carriera oltre l'adeguamento automatico; per le spese vive un eventuale cambio di stile di vita. Lasciali a 0% per tenere entrambe costanti in termini reali come finora.
         </div>
         <div className="note">
-          Prelievi dal portafoglio personale calcolati al lordo dell'imposta sulla sola quota di plusvalenza (non sul capitale versato), in proporzione al mix azionario/obbligazionario di quell'anno secondo il glide path. 12,5% è l'aliquota reale solo per titoli di stato; l'oro fisico/ETC è tassato al 26%, per questo l'aliquota obblig./oro di default è impostata a un valore intermedio (20%) — modificala in base al tuo mix reale.
+          Prelievi dal portafoglio personale calcolati al lordo dell'imposta sulla sola quota di plusvalenza (non sul capitale versato), in proporzione al mix di quell'anno. 12,5% è l'aliquota reale per i titoli di stato (default obbligazioni); oro fisico/ETC e bitcoin sono tassati al 26% come le azioni — modifica le aliquote in base al tuo mix reale.
         </div>
         <div className="note">
           Guardrail cuscinetto: il verdetto in cima alla pagina ora richiede che il portafoglio personale non scenda mai sotto questa soglia, non solo che non si azzeri — un margine per imprevisti, spese straordinarie o mercati peggiori delle attese. Essendo il modello già in termini reali, questo importo resta automaticamente costante in potere d'acquisto, senza bisogno di ulteriori aggiustamenti per l'inflazione.
