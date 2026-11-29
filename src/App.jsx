@@ -400,7 +400,7 @@ function makeLineActiveDot(dataKey, color) {
   };
 }
 
-function ChartLegend({ payload }) {
+function ChartLegend({ payload, hiddenSeries, onToggle }) {
   if (!payload || payload.length === 0) return null;
   return (
     <ul
@@ -408,7 +408,7 @@ function ChartLegend({ payload }) {
         display: "flex",
         flexWrap: "wrap",
         justifyContent: "center",
-        gap: "6px 14px",
+        gap: "4px 10px",
         listStyle: "none",
         margin: 0,
         padding: "8px 8px 2px",
@@ -419,32 +419,54 @@ function ChartLegend({ payload }) {
       }}
     >
       {payload.map((entry) => {
-        const key = entry.dataKey;
+        const key = String(entry.dataKey);
         const marker = LINE_MARKERS[key];
         const strokeDasharray = entry.payload?.strokeDasharray;
         const fill = entry.payload?.fill;
         const stroke = entry.color || entry.payload?.stroke || "#1D2B28";
+        const isHidden = Boolean(entry.inactive || hiddenSeries?.[key]);
         return (
-          <li key={String(key)} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-            <svg width={20} height={12} style={{ flexShrink: 0, overflow: "visible" }}>
-              {marker ? (
-                <>
-                  <line
-                    x1={0}
-                    y1={6}
-                    x2={20}
-                    y2={6}
-                    stroke={stroke}
-                    strokeWidth={entry.payload?.strokeWidth || 1.8}
-                    strokeDasharray={strokeDasharray}
-                  />
-                  <MarkerSymbol symbol={marker.symbol} cx={10} cy={6} color={stroke} size={7.5} />
-                </>
-              ) : (
-                <rect x={2} y={2} width={16} height={8} rx={1} fill={fill || stroke} stroke={stroke} strokeWidth={1.2} />
-              )}
-            </svg>
-            <span>{entry.value}</span>
+          <li key={key} style={{ display: "inline-flex" }}>
+            <button
+              type="button"
+              onClick={() => onToggle?.(key)}
+              aria-pressed={!isHidden}
+              title={isHidden ? "Clicca per mostrare" : "Clicca per nascondere"}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                background: "transparent",
+                border: "none",
+                padding: "2px 4px",
+                borderRadius: 3,
+                cursor: "pointer",
+                font: "inherit",
+                color: "inherit",
+                opacity: isHidden ? 0.4 : 1,
+                textDecoration: isHidden ? "line-through" : "none",
+              }}
+            >
+              <svg width={20} height={12} style={{ flexShrink: 0, overflow: "visible" }}>
+                {marker ? (
+                  <>
+                    <line
+                      x1={0}
+                      y1={6}
+                      x2={20}
+                      y2={6}
+                      stroke={stroke}
+                      strokeWidth={entry.payload?.strokeWidth || 1.8}
+                      strokeDasharray={strokeDasharray}
+                    />
+                    <MarkerSymbol symbol={marker.symbol} cx={10} cy={6} color={stroke} size={7.5} />
+                  </>
+                ) : (
+                  <rect x={2} y={2} width={16} height={8} rx={1} fill={fill || stroke} stroke={stroke} strokeWidth={1.2} />
+                )}
+              </svg>
+              <span>{entry.value}</span>
+            </button>
           </li>
         );
       })}
@@ -549,6 +571,8 @@ export default function App() {
   const [p, setP] = useState(loadInitialParams);
   const [importError, setImportError] = useState("");
   const [mergePortfolio, setMergePortfolio] = useState(false);
+  const [hiddenSeries, setHiddenSeries] = useState({});
+  const toggleSeries = (key) => setHiddenSeries((prev) => ({ ...prev, [key]: !prev[key] }));
 
   useEffect(() => {
     try {
@@ -776,22 +800,22 @@ export default function App() {
               itemStyle={{ fontSize: 11, whiteSpace: "normal", lineHeight: 1.3 }}
               labelStyle={{ fontSize: 11.5, fontWeight: 600 }}
             />
-            <Legend verticalAlign="bottom" content={<ChartLegend />} />
+            <Legend verticalAlign="bottom" content={<ChartLegend hiddenSeries={hiddenSeries} onToggle={toggleSeries} />} />
             {!mergePortfolio && (
               <>
-                <Area yAxisId="left" type="monotone" dataKey="azioni" name="Azioni" stackId="1" fill="#12332CB0" stroke="#12332C" strokeWidth={1.5} />
-                <Area yAxisId="left" type="monotone" dataKey="obbligazioni" name="Obbligazioni" stackId="1" fill="#B8862B55" stroke="#B8862B" strokeWidth={1.5} />
-                <Area yAxisId="left" type="monotone" dataKey="oro" name="Oro" stackId="1" fill="#D4B04688" stroke="#B08A2E" strokeWidth={1.5} />
-                <Area yAxisId="left" type="monotone" dataKey="bitcoin" name="Bitcoin" stackId="1" fill="#7A4CA033" stroke="#7A4CA0" strokeWidth={1.5} />
+                <Area yAxisId="left" type="monotone" dataKey="azioni" name="Azioni" stackId="1" fill="#12332CB0" stroke="#12332C" strokeWidth={1.5} hide={Boolean(hiddenSeries.azioni)} />
+                <Area yAxisId="left" type="monotone" dataKey="obbligazioni" name="Obbligazioni" stackId="1" fill="#B8862B55" stroke="#B8862B" strokeWidth={1.5} hide={Boolean(hiddenSeries.obbligazioni)} />
+                <Area yAxisId="left" type="monotone" dataKey="oro" name="Oro" stackId="1" fill="#D4B04688" stroke="#B08A2E" strokeWidth={1.5} hide={Boolean(hiddenSeries.oro)} />
+                <Area yAxisId="left" type="monotone" dataKey="bitcoin" name="Bitcoin" stackId="1" fill="#7A4CA033" stroke="#7A4CA0" strokeWidth={1.5} hide={Boolean(hiddenSeries.bitcoin)} />
               </>
             )}
-            <Line yAxisId="left" type="monotone" dataKey="fondo" name="Fondo pensione (accumulo)" stroke="#7A3B2E" strokeWidth={2} dot={makeLineDot("fondo", "#7A3B2E")} activeDot={makeLineActiveDot("fondo", "#7A3B2E")} />
-            <Line yAxisId="left" type="monotone" dataKey="montanteInps" name="Montante contributivo INPS" stroke="#3B5A8A" strokeWidth={2} strokeDasharray="4 2" dot={makeLineDot("montanteInps", "#3B5A8A")} activeDot={makeLineActiveDot("montanteInps", "#3B5A8A")} />
-            <Line yAxisId="left" type="monotone" dataKey="capitaleVersato" name="Capitale versato (senza rendimenti)" stroke="#6B655A" strokeWidth={1.5} strokeDasharray="1 3" dot={makeLineDot("capitaleVersato", "#6B655A")} activeDot={makeLineActiveDot("capitaleVersato", "#6B655A")} />
-            <Line yAxisId="left" type="monotone" dataKey="mcP75" name="Montecarlo 75° percentile" stroke="#C2185B" strokeWidth={1.5} strokeDasharray="5 3" dot={makeLineDot("mcP75", "#C2185B")} activeDot={makeLineActiveDot("mcP75", "#C2185B")} />
-            <Line yAxisId="left" type="monotone" dataKey="mcMedian" name="Montecarlo mediana" stroke="#C2185B" strokeWidth={2.5} dot={makeLineDot("mcMedian", "#C2185B")} activeDot={makeLineActiveDot("mcMedian", "#C2185B")} />
-            <Line yAxisId="left" type="monotone" dataKey="mcP25" name="Montecarlo 25° percentile" stroke="#C2185B" strokeWidth={1.5} strokeDasharray="5 3" dot={makeLineDot("mcP25", "#C2185B")} activeDot={makeLineActiveDot("mcP25", "#C2185B")} />
-            <Line yAxisId="right" type="monotone" dataKey="speseAnnue" name="Spese vive annue (asse destro)" stroke="#8A5A00" strokeWidth={1.5} strokeDasharray="6 2" dot={makeLineDot("speseAnnue", "#8A5A00")} activeDot={makeLineActiveDot("speseAnnue", "#8A5A00")} />
+            <Line yAxisId="left" type="monotone" dataKey="fondo" name="Fondo pensione (accumulo)" stroke="#7A3B2E" strokeWidth={2} dot={makeLineDot("fondo", "#7A3B2E")} activeDot={makeLineActiveDot("fondo", "#7A3B2E")} hide={Boolean(hiddenSeries.fondo)} />
+            <Line yAxisId="left" type="monotone" dataKey="montanteInps" name="Montante contributivo INPS" stroke="#3B5A8A" strokeWidth={2} strokeDasharray="4 2" dot={makeLineDot("montanteInps", "#3B5A8A")} activeDot={makeLineActiveDot("montanteInps", "#3B5A8A")} hide={Boolean(hiddenSeries.montanteInps)} />
+            <Line yAxisId="left" type="monotone" dataKey="capitaleVersato" name="Capitale versato (senza rendimenti)" stroke="#6B655A" strokeWidth={1.5} strokeDasharray="1 3" dot={makeLineDot("capitaleVersato", "#6B655A")} activeDot={makeLineActiveDot("capitaleVersato", "#6B655A")} hide={Boolean(hiddenSeries.capitaleVersato)} />
+            <Line yAxisId="left" type="monotone" dataKey="mcP75" name="Montecarlo 75° percentile" stroke="#C2185B" strokeWidth={1.5} strokeDasharray="5 3" dot={makeLineDot("mcP75", "#C2185B")} activeDot={makeLineActiveDot("mcP75", "#C2185B")} hide={Boolean(hiddenSeries.mcP75)} />
+            <Line yAxisId="left" type="monotone" dataKey="mcMedian" name="Montecarlo mediana" stroke="#C2185B" strokeWidth={2.5} dot={makeLineDot("mcMedian", "#C2185B")} activeDot={makeLineActiveDot("mcMedian", "#C2185B")} hide={Boolean(hiddenSeries.mcMedian)} />
+            <Line yAxisId="left" type="monotone" dataKey="mcP25" name="Montecarlo 25° percentile" stroke="#C2185B" strokeWidth={1.5} strokeDasharray="5 3" dot={makeLineDot("mcP25", "#C2185B")} activeDot={makeLineActiveDot("mcP25", "#C2185B")} hide={Boolean(hiddenSeries.mcP25)} />
+            <Line yAxisId="right" type="monotone" dataKey="speseAnnue" name="Spese vive annue (asse destro)" stroke="#8A5A00" strokeWidth={1.5} strokeDasharray="6 2" dot={makeLineDot("speseAnnue", "#8A5A00")} activeDot={makeLineActiveDot("speseAnnue", "#8A5A00")} hide={Boolean(hiddenSeries.speseAnnue)} />
             <ReferenceLine yAxisId="left" x={p.retireAge} stroke="#8A8578" strokeDasharray="3 3"
               label={<StackedRefLabel value="Stop lavoro" fill="#5C6B67" yOffset={4} />} />
             <ReferenceLine yAxisId="left" x={p.renditaAge} stroke="#8A8578" strokeDasharray="3 3"
